@@ -84,7 +84,11 @@ def parse_ie(blob):
                 raise ValueError("terminator must be the last element")
             closed = True
             break
+        if items and ident <= items[-1][0]:
+            raise ValueError("identifiers must strictly increase")
         items.append((ident, value))
+    if not closed:
+        raise ValueError("element list has no terminator")
     return items
 
 
@@ -97,8 +101,8 @@ def parse_ranging_control(value):
         "round_duration": int.from_bytes(value[0:2], "big"),
         "slot_duration": int.from_bytes(value[2:4], "big"),
         "sts_mode": value[4],
-        "device_count": value[6],
-        "slot_count": value[5],
+        "device_count": value[5],
+        "slot_count": value[6],
     }
 
 
@@ -114,6 +118,8 @@ def check_ranging_control(control, policy):
     limit = policy.get("max_devices", 8)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError("max devices must be a positive integer")
+    if control["sts_mode"] not in modes:
+        return _bad("sts")
     if control["device_count"] > limit:
         return _bad("devices")
     if control["slot_count"] < control["device_count"]:
@@ -146,12 +152,12 @@ def assign_slots(devices, policy):
         seen.add(address)
     if len(devices) > slot_count:
         return _bad("slots")
-    ordered = sorted(devices, key=lambda address: format(address, "X"))
+    ordered = sorted(devices)
     return {
         "ok": True,
         "reason": None,
         "slots": {
-            address: (start + index) % len(ordered) for index, address in enumerate(ordered)
+            address: (start + index) % slot_count for index, address in enumerate(ordered)
         },
     }
 
@@ -175,8 +181,8 @@ def parse_report(blob):
         "round": blob[4],
         "slot": blob[5],
         "address": int.from_bytes(blob[6:8], "little"),
-        "t_rx": int.from_bytes(blob[8:12], "big"),
-        "t_tx": int.from_bytes(blob[12:16], "big"),
+        "t_rx": int.from_bytes(blob[8:12], "little"),
+        "t_tx": int.from_bytes(blob[12:16], "little"),
         "quality": blob[16],
     }
 
@@ -198,7 +204,7 @@ def check_report(report, policy, slots):
     quality = policy.get("quality_min", 0)
     if isinstance(quality, bool) or not isinstance(quality, int):
         raise ValueError("quality floor must be an integer")
-    if report["quality"] <= quality:
+    if report["quality"] < quality:
         return _bad("quality")
     if report["t_rx"] <= report["t_tx"]:
         return _bad("timing")
@@ -211,7 +217,7 @@ def distance_cm(report, reply_ticks):
         raise ValueError("report must be a mapping")
     if isinstance(reply_ticks, bool) or not isinstance(reply_ticks, int) or reply_ticks < 0:
         raise ValueError("reply ticks must be a non-negative integer")
-    span = report["t_rx"] - report["t_tx"]
+    span = report["t_rx"] - report["t_tx"] - reply_ticks
     if span <= 0 or span % 2:
         raise ValueError("round trip is not a usable even span")
     return (span // 2) * TICK_CM
@@ -244,12 +250,12 @@ def range_session(control_ie, devices, reports, policy):
         control = parse_ranging_control(bodies[0])
     except ValueError:
         return _no("control")
-    allocated = assign_slots(devices, {**policy, "slot_count": control["slot_count"]})
-    if not allocated["ok"]:
-        return _no(allocated["reason"])
     verdict = check_ranging_control(control, policy)
     if not verdict["ok"]:
         return _no(verdict["reason"])
+    allocated = assign_slots(devices, {**policy, "slot_count": control["slot_count"]})
+    if not allocated["ok"]:
+        return _no(allocated["reason"])
     slots = allocated["slots"]
     distances = {}
     for blob in reports:
